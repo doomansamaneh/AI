@@ -13,3 +13,8 @@ venv/
 .env
 .env.*
 !.env.example
+
+# Current-user encrypted credentials and their temporary replacements
+/core/embeddings/.secrets/
+*.dpapi
+*.dpapi.tmp

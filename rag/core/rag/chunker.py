@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -11,13 +12,14 @@ from tempfile import NamedTemporaryFile
 BASE = Path(__file__).resolve().parents[2]
 SOURCE = BASE / 'products' / 'landa' / 'knowledge_base' / 'sources'
 OUTPUT = BASE / 'data' / 'landa' / 'chunks'
-VERSION = 3
+VERSION = 6
 MAX_CHARS = 1400
 OVERLAP = 180
 INTERVAL = 2.0
 HEADING = re.compile(r'^ {0,3}(#{1,6})\s+(.+?)\s*#*\s*$')
 FENCE = re.compile(r'^ {0,3}(`{3,}|~{3,})(.*)$')
 RULE = re.compile(r'^\s*(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$')
+LIST_ITEM = re.compile(r'^(\s*)(?:\d+[.)]|[-+*])\s+')
 
 
 def digest(data):
@@ -76,6 +78,7 @@ def chunks(text, source):
             level = len(heading[1])
             headings = [(l, t) for l, t in headings if l < level]
             headings.append((level, heading[2]))
+            entries.append((list(headings), 'heading', None))
             i += 1
             continue
         if i + 1 < len(lines) and table_row(line) and separator(lines[i + 1]):
@@ -88,13 +91,31 @@ def chunks(text, source):
             entries.append((list(headings), 'table', (header, rows)))
             continue
         block = [line]
-        is_item = bool(re.match(r'^\s*(?:\d+[.)]|[-+*])\s+', line))
+        item = LIST_ITEM.match(line)
+        is_item = item is not None
+        item_indent = len(item[1].expandtabs(4)) if item else 0
         i += 1
-        while i < len(lines) and lines[i].strip():
+        while i < len(lines):
             nxt = lines[i]
+            if not nxt.strip():
+                # Blank lines inside a nested list do not detach its children.
+                following = i + 1
+                while following < len(lines) and not lines[following].strip():
+                    following += 1
+                if (is_item and following < len(lines)
+                        and len(lines[following]) - len(lines[following].lstrip(' ')) > item_indent):
+                    block.extend(lines[i:following])
+                    i = following
+                    continue
+                break
+            next_item = LIST_ITEM.match(nxt)
+            if is_item and len(nxt.expandtabs(4)) - len(nxt.expandtabs(4).lstrip()) > item_indent:
+                block.append(nxt)
+                i += 1
+                continue
             if (HEADING.match(nxt) or FENCE.match(nxt) or RULE.fullmatch(nxt)
                     or (i + 1 < len(lines) and table_row(nxt) and separator(lines[i + 1]))
-                    or re.match(r'^\s*(?:\d+[.)]|[-+*])\s+', nxt)):
+                    or next_item):
                 break
             block.append(nxt)
             i += 1
@@ -125,6 +146,10 @@ def chunks(text, source):
             current = ''
 
     for h, kind, value in entries:
+        # Every heading starts a new section, including repeated heading titles.
+        if kind == 'heading':
+            flush()
+            continue
         # Structural blocks remain intact; explicitly flag oversized rows/code.
         if kind in ('table', 'code'):
             flush()
@@ -140,15 +165,18 @@ def chunks(text, source):
                     body += '\n' + row
                 emit(body, h, 'table')
             continue
-        if current and h != current_headings:
-            # Keep short related subsections together with their own headings.
-            extra = prefix(h) + '\n\n' + value
-            common_root = h and current_headings and h[0] == current_headings[0]
-            if common_root and len(current) < 400 and len(prefix(current_headings)) + len(current) + len(extra) + 4 <= MAX_CHARS:
-                current += '\n\n' + extra
-                continue
-            flush()
         budget = max(1, MAX_CHARS - len(prefix(h)) - 2)
+        if kind == 'step':
+            # Keep each parent step and its children together, preserving indentation.
+            # A large list item is flagged oversized instead of losing its condition.
+            if current and len(current) + len(value) + 2 > budget:
+                flush()
+            current_headings = h
+            if len(value) > budget:
+                emit(value, h, 'text')
+            else:
+                current = current + '\n\n' + value if current else value
+            continue
         # Oversized single steps/sentences require splitting; overlap complete sentences.
         parts = list(split_long(value, budget))
         for part in parts:
@@ -181,11 +209,27 @@ def atomic_write(path, data):
 _pending = {}
 
 
-def sync(force=False, settle_seconds=0):
+def discover_sources():
+    """Abort an incomplete scan before updating or pruning any output."""
+    def scan_error(error):
+        raise error
+
+    paths = []
+    for folder, directories, filenames in os.walk(SOURCE, onerror=scan_error):
+        for name in filenames:
+            path = Path(folder) / name
+            if path.suffix.lower() in {'.md', '.txt'}:
+                paths.append(path)
+    return sorted(paths)
+
+
+def sync(force=False, settle_seconds=0, allow_empty=False):
     if not SOURCE.is_dir():
         raise FileNotFoundError(f'Source folder unavailable: {SOURCE}')
     # Finish discovery before deleting any old outputs.
-    paths = sorted(p for p in SOURCE.rglob('*') if p.is_file() and p.suffix.lower() in {'.md', '.txt'})
+    paths = discover_sources()
+    if not paths and not allow_empty:
+        raise OSError('No Markdown or text sources found; outputs preserved. Use --allow-empty to authorize an empty build.')
     OUTPUT.mkdir(parents=True, exist_ok=True)
     manifest_path = OUTPUT / '.manifest.json'
     try:
@@ -196,6 +240,7 @@ def sync(force=False, settle_seconds=0):
     except (OSError, ValueError):
         old = {}
     new, seen, changed = {}, set(), 0
+    failures, pending = [], []
     for path in paths:
         rel = path.relative_to(SOURCE).as_posix()
         seen.add(rel)
@@ -209,6 +254,7 @@ def sync(force=False, settle_seconds=0):
             raw = path.read_bytes()
             after = path.stat()
             if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+                pending.append(rel)
                 continue
             fingerprint = digest(raw + f'{VERSION}:{MAX_CHARS}:{OVERLAP}'.encode())
             cached = old.get(rel, {})
@@ -222,6 +268,7 @@ def sync(force=False, settle_seconds=0):
                 if _pending.get(rel, (None,))[0] != fingerprint:
                     _pending[rel] = (fingerprint, now)
                 if now - _pending[rel][1] < settle_seconds:
+                    pending.append(rel)
                     continue
             records = chunks(raw.decode('utf-8-sig'), rel)
             data = ''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in records).encode('utf-8')
@@ -231,19 +278,36 @@ def sync(force=False, settle_seconds=0):
             changed += 1
             print(f'Updated: {rel} ({len(records)} chunks)', flush=True)
         except (OSError, UnicodeError) as error:
+            failures.append(rel)
             print(f'Error: {rel}: {error}; keeping previous output and retrying.', flush=True)
-    for dest in OUTPUT.rglob('*.jsonl'):
-        rel = dest.relative_to(OUTPUT).as_posix()[:-6]
-        if rel.lower().endswith(('.md', '.txt')) and rel not in seen:
-            if dest.resolve().is_relative_to(OUTPUT.resolve()):
+    # Only the previous manifest establishes ownership of an obsolete output.
+    for rel in old:
+        if rel not in seen:
+            dest = OUTPUT / (rel + '.jsonl')
+            if (Path(rel).is_absolute() or '..' in Path(rel).parts
+                    or not rel.lower().endswith(('.md', '.txt'))
+                    or not dest.resolve().is_relative_to(OUTPUT.resolve())):
+                new[rel] = old[rel]
+                failures.append(rel)
+                print(f'Error: unsafe manifest path: {rel}; output preserved.', flush=True)
+                continue
+            try:
+                existed = dest.exists()
                 dest.unlink(missing_ok=True)
-                changed += 1
-                print(f'Removed: {rel}', flush=True)
+                if existed:
+                    changed += 1
+                    print(f'Removed: {rel}', flush=True)
+            except OSError as error:
+                new[rel] = old[rel]
+                failures.append(rel)
+                print(f'Error: removing {rel}: {error}; retrying.', flush=True)
     for rel in list(_pending):
         if rel not in seen:
             _pending.pop(rel, None)
     if old != new or not manifest_path.exists() or force:
         atomic_write(manifest_path, json.dumps({'version': VERSION, 'files': new}, ensure_ascii=False, indent=2).encode('utf-8'))
+    if failures or (pending and not settle_seconds):
+        raise OSError(f'Incomplete synchronization: {len(failures)} failed, {len(pending)} pending.')
     return changed
 
 
@@ -278,6 +342,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--once', action='store_true')
     parser.add_argument('--rebuild', action='store_true')
+    parser.add_argument('--allow-empty', action='store_true',
+                        help='Allow a build with no sources and remove previously managed outputs.')
     parser.add_argument('--source', type=Path, default=SOURCE)
     parser.add_argument('--output', type=Path, default=OUTPUT)
     parser.add_argument('--interval', type=float, default=INTERVAL)
@@ -292,14 +358,19 @@ def main():
             raise FileNotFoundError(SOURCE)
         with single_writer():
             print(f'Source: {SOURCE}\nOutput: {OUTPUT}', flush=True)
-            sync(force=args.rebuild)
+            try:
+                sync(force=args.rebuild, allow_empty=args.allow_empty)
+            except OSError as error:
+                if args.once:
+                    raise
+                print(f'Sync error: {error}; retrying.', flush=True)
             if args.once:
                 return 0
             print('Watching source folder. Keep this window open; Ctrl+C to stop.', flush=True)
             while True:
                 time.sleep(args.interval)
                 try:
-                    sync(settle_seconds=min(1.0, args.interval))
+                    sync(settle_seconds=min(1.0, args.interval), allow_empty=args.allow_empty)
                 except (OSError, ValueError) as error:
                     print(f'Sync error: {error}; retrying.', flush=True)
     except KeyboardInterrupt:
